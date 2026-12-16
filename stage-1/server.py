@@ -238,6 +238,71 @@ def exposure_weight(state, exposure, day):
     return criticality * advisory["severity"] * exploit_multiplier * overdue_multiplier
 
 
+def plan_upgrade_closes_exposure(state, deployment_id, package, target_version, day):
+    """Check an upgrade against scan evidence and advisories available by plan day.
+
+    The current scan can be newer than a stored plan, so validate against the
+    successful scan request records retained for the deployment. A matching
+    /plans idempotency record alone is not evidence: that record is part of the
+    imported document too.
+    """
+    target = parse_version(target_version)
+    scan_path = re.compile(r"/deployments/([^/]+)/scans$")
+    for record in state["idempotency"].values():
+        if not isinstance(record, dict) or record.get("status") != 200:
+            continue
+        match = scan_path.fullmatch(record.get("path", "")) if isinstance(record.get("path"), str) else None
+        if match is None or match.group(1) != deployment_id:
+            continue
+        try:
+            request = json.loads(record["body"])
+            response = record["response"]["deployment"]
+        except (KeyError, TypeError, json.JSONDecodeError):
+            continue
+        scan_day = request.get("day") if isinstance(request, dict) else None
+        packages = request.get("packages") if isinstance(request, dict) else None
+        if (not isinstance(response, dict) or not is_int(scan_day) or scan_day > day
+                or not isinstance(packages, list)
+                or response.get("deployment_id") != deployment_id
+                or response.get("last_scan_day") != scan_day):
+            continue
+        try:
+            ordered_packages = sorted(packages, key=lambda item: item["package"])
+        except (KeyError, TypeError):
+            continue
+        if response.get("packages") != ordered_packages:
+            continue
+        installed = None
+        valid_scan = True
+        for item in ordered_packages:
+            if not isinstance(item, dict) or set(item) != {"package", "version"}:
+                valid_scan = False
+                break
+            release = state["releases"].get(item["package"] + "@" + item["version"])
+            if release is None or release["day"] > scan_day:
+                valid_scan = False
+                break
+            if item["package"] == package:
+                installed = item["version"]
+        if not valid_scan or installed is None:
+            continue
+        if not isinstance(installed, str):
+            continue
+        try:
+            installed_version = parse_version(installed)
+        except APIError:
+            continue
+        if installed_version >= target:
+            continue
+        for advisory in state["advisories"].values():
+            if (advisory["package"] == package
+                    and advisory["published_day"] <= day
+                    and in_ranges(installed, advisory["ranges"])
+                    and not in_ranges(target_version, advisory["ranges"])):
+                return True
+    return False
+
+
 def validate_reset(body):
     require_object(body, {"teams", "deployments", "feed_token", "scanner_token", "ops_token"},
                    {"teams", "deployments", "feed_token", "scanner_token", "ops_token"})
@@ -413,30 +478,8 @@ def validate_export(doc):
                     raise ValueError("plan references unknown release")
                 if (did, package) in seen_upgrades or day % 7 not in deployment_config(state["deployments"][did], day)["windows"]:
                     raise ValueError("invalid plan eligibility")
-                scan = state["scans"].get(did)
-                if scan is None:
-                    raise ValueError("plan upgrade has no deployment scan")
-                # A later scan may already have carried out the plan, and a
-                # same-day scan may have happened after it. Only use an earlier
-                # latest scan to prove the package state at plan time.
-                if scan["day"] < day:
-                    current = {p["package"]: p["version"] for p in scan["packages"]}.get(package)
-                    if current is None:
-                        raise ValueError("plan upgrades a package not running at plan time")
-                    if parse_version(upgrade["version"]) <= parse_version(current):
-                        raise ValueError("plan upgrade is not newer than the running version")
-                    closes_exposure = any(
-                        exposure["deployment_id"] == did
-                        and exposure["package"] == package
-                        and exposure["version"] == current
-                        and exposure["opened_day"] <= day
-                        and state["advisories"][exposure["advisory_id"]]["published_day"] <= day
-                        and in_ranges(current, state["advisories"][exposure["advisory_id"]]["ranges"])
-                        and not in_ranges(upgrade["version"], state["advisories"][exposure["advisory_id"]]["ranges"])
-                        for exposure in state["exposures"].values()
-                    )
-                    if not closes_exposure:
-                        raise ValueError("plan upgrade does not close an open exposure")
+                if not plan_upgrade_closes_exposure(state, did, package, upgrade["version"], day):
+                    raise ValueError("plan upgrade has no scan-backed exposure to close")
                 seen_upgrades.add((did, package))
         for idem in state["idempotency"].values():
             if not isinstance(idem, dict) or set(idem) != {"path", "body", "status", "response"}:
