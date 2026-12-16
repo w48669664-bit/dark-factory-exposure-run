@@ -390,6 +390,16 @@ def validate_export(doc):
             day = plan["day"]
             if not is_int(day) or not 0 <= day <= high_day or plan_key != str(day) or not is_int(plan["slots"]) or not 0 <= plan["slots"] <= 1000 or not isinstance(plan["upgrades"], list) or len(plan["upgrades"]) > plan["slots"]:
                 raise ValueError("invalid plan value")
+            request_body = canonical({"day": day, "slots": plan["slots"]})
+            if not any(
+                isinstance(idem, dict)
+                and idem.get("path") == "/plans"
+                and idem.get("body") == request_body
+                and idem.get("status") == 201
+                and idem.get("response") == {"plan": plan}
+                for idem in state["idempotency"].values()
+            ):
+                raise ValueError("plan has no matching successful request")
             seen_upgrades = set()
             for upgrade in plan["upgrades"]:
                 if not isinstance(upgrade, dict) or set(upgrade) != {"deployment_id", "package", "version"}:
@@ -756,10 +766,11 @@ def execute(state, method, path, query, body, principal):
             best = None
             best_weight = 0
             for _, version in group["options"]:
-                closed = sum(weight for aid, weight in group["exposure_weights"].items()
-                             if not in_ranges(version, state["advisories"][aid]["ranges"]))
-                if closed > best_weight:
-                    best, best_weight = version, closed
+                closed = [aid for aid in group["exposure_weights"]
+                          if not in_ranges(version, state["advisories"][aid]["ranges"])]
+                closed_weight = sum(group["exposure_weights"][aid] for aid in closed)
+                if closed and (best is None or closed_weight > best_weight):
+                    best, best_weight = version, closed_weight
             if best is not None:
                 candidates.append({"deployment_id": did, "package": package, "version": best, "weight": best_weight})
         candidates.sort(key=lambda c: (-c["weight"], c["deployment_id"], c["package"], parse_version(c["version"])))
