@@ -1,0 +1,723 @@
+#!/usr/bin/env python3
+"""HTTP-only exposure service for Stage 1."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+
+DB_PATH = os.environ.get("EXPOSURE_DB", "/data/exposure.sqlite3")
+LOCK = threading.RLock()
+PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+VERSION_RE = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$")
+
+
+class APIError(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def fail(status: int, code: str, message: str):
+    raise APIError(status, code, message)
+
+
+def error(status: int, code: str, message: str):
+    return status, {"error": {"code": code, "message": message}}
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def empty_state():
+    return {
+        "schema": 1,
+        "teams": {},
+        "deployments": {},
+        "tokens": {},
+        "used_tokens": [],
+        "releases": {},
+        "advisories": {},
+        "scans": {},
+        "exposures": {},
+        "plans": {},
+        "idempotency": {},
+        "high_day": 0,
+    }
+
+
+def db_connect():
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=5, isolation_level=None, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=FULL")
+    conn.execute("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)")
+    return conn
+
+
+DB = db_connect()
+row = DB.execute("SELECT data FROM state WHERE id=1").fetchone()
+STATE = json.loads(row[0]) if row else empty_state()
+if not row:
+    DB.execute("INSERT INTO state(id,data) VALUES(1,?)", (canonical(STATE),))
+
+
+def persist(state):
+    DB.execute("BEGIN IMMEDIATE")
+    try:
+        DB.execute("INSERT INTO state(id,data) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", (canonical(state),))
+        DB.execute("COMMIT")
+    except Exception:
+        DB.execute("ROLLBACK")
+        raise
+
+
+def is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def require_object(value, allowed, required=()):
+    if not isinstance(value, dict) or any(k not in allowed for k in value) or any(k not in value for k in required):
+        fail(422, "validation_failed", "The request body has missing, unknown, or invalid fields.")
+    return value
+
+
+def nonempty_string(value):
+    return isinstance(value, str) and len(value) > 0
+
+
+def valid_package(value):
+    return isinstance(value, str) and PACKAGE_RE.fullmatch(value) is not None
+
+
+def valid_id(value):
+    return isinstance(value, str) and ID_RE.fullmatch(value) is not None
+
+
+def parse_version(value):
+    if not isinstance(value, str):
+        fail(422, "validation_failed", "Version must be MAJOR.MINOR.PATCH.")
+    match = VERSION_RE.fullmatch(value)
+    if not match:
+        fail(422, "validation_failed", "Version must be MAJOR.MINOR.PATCH with canonical non-negative components.")
+    return tuple(int(part) for part in match.groups())
+
+
+def validate_day(body):
+    day = body.get("day")
+    if not is_int(day) or day < 0:
+        fail(422, "validation_failed", "day must be a non-negative integer.")
+    return day
+
+
+def check_fresh_day(state, day):
+    if day < state["high_day"]:
+        fail(409, "stale_time", "The requested day is below the highest accepted day.")
+
+
+def validate_windows(value):
+    if not isinstance(value, list) or not value or any(not is_int(x) or x < 0 or x > 6 for x in value) or len(set(value)) != len(value):
+        fail(422, "validation_failed", "windows must contain distinct integers from 0 through 6.")
+    return sorted(value)
+
+
+def validate_range(value):
+    require_object(value, {"introduced", "fixed"}, {"introduced", "fixed"})
+    introduced = value["introduced"]
+    fixed = value["fixed"]
+    iv = None if introduced is None else parse_version(introduced)
+    fv = None if fixed is None else parse_version(fixed)
+    if iv is not None and fv is not None and iv >= fv:
+        fail(422, "validation_failed", "introduced must be older than fixed.")
+    return {"introduced": introduced, "fixed": fixed}
+
+
+def in_ranges(version, ranges):
+    v = parse_version(version)
+    for item in ranges:
+        intro = None if item["introduced"] is None else parse_version(item["introduced"])
+        fixed = None if item["fixed"] is None else parse_version(item["fixed"])
+        if (intro is None or v >= intro) and (fixed is None or v < fixed):
+            return True
+    return False
+
+
+def caller_for_token(state, token):
+    if not isinstance(token, str):
+        return None
+    return state["tokens"].get(token)
+
+
+def principal_id(principal):
+    if principal["role"] == "team":
+        return "team:" + principal["team_id"]
+    return principal["role"]
+
+
+def deployment_config(dep, day):
+    result = dep["history"][0]
+    for entry in dep["history"]:
+        if entry["day"] <= day:
+            result = entry
+        else:
+            break
+    return result
+
+
+def current_packages(state, deployment_id):
+    return state["scans"].get(deployment_id, {}).get("packages", [])
+
+
+def fix_after(severity):
+    if severity >= 90:
+        return 7
+    if severity >= 70:
+        return 30
+    if severity >= 40:
+        return 90
+    return 180
+
+
+def refresh_exposures(state, day, deployment_ids=None):
+    ids = sorted(deployment_ids if deployment_ids is not None else state["deployments"])
+    for deployment_id in ids:
+        if deployment_id not in state["deployments"]:
+            continue
+        packages = {p["package"]: p["version"] for p in current_packages(state, deployment_id)}
+        for advisory_id, advisory in sorted(state["advisories"].items()):
+            key = deployment_id + "\u0000" + advisory_id
+            version = packages.get(advisory["package"])
+            open_now = version is not None and in_ranges(version, advisory["ranges"])
+            if open_now:
+                if key in state["exposures"]:
+                    state["exposures"][key]["version"] = version
+                else:
+                    state["exposures"][key] = {
+                        "deployment_id": deployment_id,
+                        "advisory_id": advisory_id,
+                        "package": advisory["package"],
+                        "version": version,
+                        "opened_day": day,
+                        "fix_by": day + fix_after(advisory["severity"]),
+                    }
+            else:
+                state["exposures"].pop(key, None)
+
+
+def visible_exposures(state, day=None):
+    day = state["high_day"] if day is None else day
+    output = []
+    for exposure in state["exposures"].values():
+        advisory = state["advisories"][exposure["advisory_id"]]
+        exploit = advisory["exploited_day"] is not None and advisory["exploited_day"] <= day
+        output.append({
+            **exposure,
+            "exploited": exploit,
+            "overdue": day > exposure["fix_by"],
+        })
+    return sorted(output, key=lambda x: (x["deployment_id"], x["advisory_id"]))
+
+
+def exposure_weight(state, exposure, day):
+    dep = state["deployments"][exposure["deployment_id"]]
+    criticality = deployment_config(dep, day)["criticality"]
+    advisory = state["advisories"][exposure["advisory_id"]]
+    exploit_multiplier = 10 if advisory["exploited_day"] is not None and advisory["exploited_day"] <= day else 1
+    overdue_multiplier = 5 if day > exposure["fix_by"] else 1
+    return criticality * advisory["severity"] * exploit_multiplier * overdue_multiplier
+
+
+def validate_reset(body):
+    require_object(body, {"teams", "deployments", "feed_token", "scanner_token", "ops_token"},
+                   {"teams", "deployments", "feed_token", "scanner_token", "ops_token"})
+    if not isinstance(body["teams"], list) or not isinstance(body["deployments"], list):
+        fail(422, "validation_failed", "teams and deployments must be arrays.")
+    s = empty_state()
+    seen_tokens = set()
+    for token in (body["feed_token"], body["scanner_token"], body["ops_token"]):
+        if not nonempty_string(token) or token in seen_tokens:
+            fail(422, "validation_failed", "Tokens must be unique non-empty strings.")
+        seen_tokens.add(token)
+    for entry in body["teams"]:
+        require_object(entry, {"team_id", "token"}, {"team_id", "token"})
+        team_id, token = entry["team_id"], entry["token"]
+        if not valid_id(team_id) or not nonempty_string(token) or team_id in s["teams"] or token in seen_tokens:
+            fail(422, "validation_failed", "Team ids and tokens must be valid, unique, non-empty strings.")
+        seen_tokens.add(token)
+        s["teams"][team_id] = {"team_id": team_id}
+        s["tokens"][token] = {"role": "team", "team_id": team_id}
+    s["tokens"][body["feed_token"]] = {"role": "feed"}
+    s["tokens"][body["scanner_token"]] = {"role": "scanner"}
+    s["tokens"][body["ops_token"]] = {"role": "ops"}
+    s["used_tokens"] = sorted(seen_tokens)
+    for entry in body["deployments"]:
+        require_object(entry, {"deployment_id", "team_id", "criticality", "windows"},
+                       {"deployment_id", "team_id", "criticality", "windows"})
+        did, tid, crit = entry["deployment_id"], entry["team_id"], entry["criticality"]
+        if not valid_id(did) or did in s["deployments"] or tid not in s["teams"] or not is_int(crit) or not 1 <= crit <= 5:
+            fail(422, "validation_failed", "Deployment ids, team references, or criticality are invalid.")
+        windows = validate_windows(entry["windows"])
+        s["deployments"][did] = {
+            "deployment_id": did,
+            "team_id": tid,
+            "history": [{"day": 0, "criticality": crit, "windows": windows}],
+        }
+    return s
+
+
+def validate_export(doc):
+    if not isinstance(doc, dict) or set(doc) != {"format", "state", "sha256"} or doc.get("format") != "exposure-stage-1":
+        fail(422, "validation_failed", "Import is not a Stage 1 export.")
+    state = doc.get("state")
+    digest = hashlib.sha256(canonical(state).encode()).hexdigest()
+    if digest != doc.get("sha256") or not isinstance(state, dict) or state.get("schema") != 1:
+        fail(422, "validation_failed", "Import export is malformed or failed its integrity check.")
+    expected = set(empty_state())
+    if set(state) != expected:
+        fail(422, "validation_failed", "Import export has an invalid state shape.")
+    # Validate graph and serialized values before replacement.
+    try:
+        if not is_int(state["high_day"]) or state["high_day"] < 0:
+            raise ValueError()
+        for token, principal in state["tokens"].items():
+            if not nonempty_string(token) or not isinstance(principal, dict) or principal.get("role") not in {"feed", "scanner", "ops", "team"}:
+                raise ValueError()
+            if principal["role"] == "team" and principal.get("team_id") not in state["teams"]:
+                raise ValueError()
+        for exposure in state["exposures"].values():
+            if exposure["deployment_id"] not in state["deployments"] or exposure["advisory_id"] not in state["advisories"]:
+                raise ValueError()
+        for idem in state["idempotency"].values():
+            if not isinstance(idem, dict) or set(idem) != {"path", "body", "status", "response"}:
+                raise ValueError()
+    except (KeyError, TypeError, ValueError):
+        fail(422, "validation_failed", "Import export state is invalid.")
+    return copy.deepcopy(state)
+
+
+def validate_body(path, method, raw):
+    if method not in {"POST", "PUT", "PATCH"}:
+        return None
+    if raw is None or raw == b"":
+        fail(422, "validation_failed", "A JSON request body is required.")
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        fail(422, "validation_failed", "Malformed JSON body.")
+    if not isinstance(body, dict):
+        fail(422, "validation_failed", "The request body must be a JSON object.")
+    return body
+
+
+def role_allowed(method, path, principal):
+    role = principal["role"]
+    if path == "/releases" and method == "POST": return role == "feed"
+    if path == "/advisories" and method == "POST": return role == "feed"
+    if re.fullmatch(r"/advisories/[^/]+/exploited", path) and method == "POST": return role == "feed"
+    if re.fullmatch(r"/advisories/[^/]+", path) and method == "GET": return role == "ops"
+    if re.fullmatch(r"/deployments/[^/]+/scans", path) and method == "POST": return role == "scanner"
+    if re.fullmatch(r"/deployments/[^/]+/changes", path) and method == "POST": return role == "ops"
+    if re.fullmatch(r"/deployments/[^/]+", path) and method == "GET": return role in {"ops", "team"}
+    if path == "/exposures" and method == "GET": return role in {"ops", "team"}
+    if path == "/plans" and method == "POST": return role == "ops"
+    if path == "/tokens" and method == "POST": return role == "ops"
+    if path == "/summary" and method == "GET": return role == "ops"
+    return False
+
+
+def validate_known_path(state, method, path, principal):
+    aid = route_id(path, r"/advisories/([^/]+)/exploited")
+    if aid is None:
+        aid = route_id(path, r"/advisories/([^/]+)")
+    if aid is not None and aid not in state["advisories"]:
+        fail(404, "not_found", "Advisory not found.")
+    did = route_id(path, r"/deployments/([^/]+)/scans")
+    if did is None:
+        did = route_id(path, r"/deployments/([^/]+)/changes")
+    if did is None:
+        did = route_id(path, r"/deployments/([^/]+)")
+    if did is not None:
+        dep = state["deployments"].get(did)
+        if dep is None or (principal["role"] == "team" and dep["team_id"] != principal["team_id"]):
+            fail(404, "not_found", "Deployment not found.")
+
+
+def route_id(path, pattern):
+    match = re.fullmatch(pattern, path)
+    return match.group(1) if match else None
+
+
+def execute(state, method, path, query, body, principal):
+    """Apply one already-authorized request to a private state copy."""
+    if path == "/_test/reset" and method == "POST":
+        new_state = validate_reset(body)
+        return 204, None, new_state
+    if path == "/_test/import" and method == "POST":
+        return 204, None, validate_export(body)
+    if path == "/_test/export" and method == "GET":
+        doc = {"format": "exposure-stage-1", "state": state}
+        doc["sha256"] = hashlib.sha256(canonical(state).encode()).hexdigest()
+        return 200, doc, state
+    if path == "/health" and method == "GET":
+        return 200, {"status": "ok"}, state
+
+    if path == "/releases" and method == "POST":
+        require_object(body, {"package", "version", "day"}, {"package", "version", "day"})
+        if not valid_package(body["package"]): fail(422, "validation_failed", "Invalid package name.")
+        parse_version(body["version"])
+        day = validate_day(body)
+        check_fresh_day(state, day)
+        key = body["package"] + "@" + body["version"]
+        if key in state["releases"]: fail(409, "already_released", "This package version is already released.")
+        state["releases"][key] = {"package": body["package"], "version": body["version"], "day": day}
+        state["high_day"] = max(state["high_day"], day)
+        return 201, {"release": state["releases"][key]}, state
+
+    if path == "/advisories" and method == "POST":
+        require_object(body, {"advisory_id", "package", "ranges", "severity", "likelihood", "day"},
+                       {"advisory_id", "package", "ranges", "severity", "likelihood", "day"})
+        aid, package = body["advisory_id"], body["package"]
+        if not valid_id(aid) or not valid_package(package): fail(422, "validation_failed", "Invalid advisory id or package name.")
+        if not isinstance(body["ranges"], list) or not 1 <= len(body["ranges"]) <= 10:
+            fail(422, "validation_failed", "ranges must contain one through ten entries.")
+        ranges = [validate_range(x) for x in body["ranges"]]
+        if not is_int(body["severity"]) or not 0 <= body["severity"] <= 100 or not is_int(body["likelihood"]) or not 0 <= body["likelihood"] <= 1000:
+            fail(422, "validation_failed", "severity or likelihood is outside its allowed range.")
+        day = validate_day(body)
+        check_fresh_day(state, day)
+        if aid in state["advisories"]: fail(409, "already_exists", "This advisory id already exists.")
+        advisory = {"advisory_id": aid, "package": package, "ranges": ranges, "severity": body["severity"],
+                    "likelihood": body["likelihood"], "published_day": day, "exploited_day": None}
+        state["advisories"][aid] = advisory
+        state["high_day"] = max(state["high_day"], day)
+        refresh_exposures(state, day)
+        return 201, {"advisory": advisory}, state
+
+    aid = route_id(path, r"/advisories/([^/]+)/exploited")
+    if aid is not None and method == "POST":
+        require_object(body, {"day"}, {"day"})
+        day = validate_day(body)
+        check_fresh_day(state, day)
+        if aid not in state["advisories"]: fail(404, "not_found", "Advisory not found.")
+        advisory = state["advisories"][aid]
+        if advisory["exploited_day"] is not None: fail(409, "already_exploited", "This advisory is already flagged as exploited.")
+        advisory["exploited_day"] = day
+        state["high_day"] = max(state["high_day"], day)
+        return 200, {"advisory": advisory}, state
+
+    aid = route_id(path, r"/advisories/([^/]+)")
+    if aid is not None and method == "GET":
+        if aid not in state["advisories"]: fail(404, "not_found", "Advisory not found.")
+        return 200, {"advisory": state["advisories"][aid]}, state
+
+    did = route_id(path, r"/deployments/([^/]+)/scans")
+    if did is not None and method == "POST":
+        require_object(body, {"day", "packages"}, {"day", "packages"})
+        day = validate_day(body)
+        if not isinstance(body["packages"], list): fail(422, "validation_failed", "packages must be an array.")
+        packages, seen = [], set()
+        for item in body["packages"]:
+            require_object(item, {"package", "version"}, {"package", "version"})
+            package = item["package"]
+            if not valid_package(package): fail(422, "validation_failed", "Invalid package name.")
+            parse_version(item["version"])
+            if package in seen: fail(422, "validation_failed", "A scan may list each package only once.")
+            seen.add(package)
+            packages.append({"package": package, "version": item["version"]})
+        packages.sort(key=lambda p: p["package"])
+        check_fresh_day(state, day)
+        dep = state["deployments"].get(did)
+        if dep is None: fail(404, "not_found", "Deployment not found.")
+        for item in packages:
+            if item["package"] + "@" + item["version"] not in state["releases"]:
+                fail(409, "unknown_release", "The scan contains a package version that has not been released.")
+        state["scans"][did] = {"day": day, "packages": packages}
+        state["high_day"] = max(state["high_day"], day)
+        refresh_exposures(state, day, [did])
+        return 200, {"deployment": deployment_view(state, did)}, state
+
+    did = route_id(path, r"/deployments/([^/]+)/changes")
+    if did is not None and method == "POST":
+        allowed = {"day", "criticality", "windows"}
+        require_object(body, allowed, {"day"})
+        if "criticality" not in body and "windows" not in body: fail(422, "validation_failed", "A change must include criticality or windows.")
+        day = validate_day(body)
+        if "criticality" in body and (not is_int(body["criticality"]) or not 1 <= body["criticality"] <= 5):
+            fail(422, "validation_failed", "criticality must be an integer from 1 through 5.")
+        new_windows = validate_windows(body["windows"]) if "windows" in body else None
+        check_fresh_day(state, day)
+        dep = state["deployments"].get(did)
+        if dep is None: fail(404, "not_found", "Deployment not found.")
+        before = deployment_config(dep, day)
+        item = {"day": day, "criticality": body.get("criticality", before["criticality"]),
+                "windows": new_windows if new_windows is not None else list(before["windows"])}
+        history = [h for h in dep["history"] if h["day"] != day]
+        history.append(item)
+        dep["history"] = sorted(history, key=lambda h: h["day"])
+        state["high_day"] = max(state["high_day"], day)
+        return 200, {"deployment": deployment_view(state, did)}, state
+
+    did = route_id(path, r"/deployments/([^/]+)")
+    if did is not None and method == "GET":
+        dep = state["deployments"].get(did)
+        if dep is None: fail(404, "not_found", "Deployment not found.")
+        if principal["role"] == "team" and dep["team_id"] != principal["team_id"]:
+            fail(404, "not_found", "Deployment not found.")
+        return 200, {"deployment": deployment_view(state, did)}, state
+
+    if path == "/exposures" and method == "GET":
+        p = query
+        raw_limit = p.get("limit", ["100"])[0]
+        if not re.fullmatch(r"[0-9]+", raw_limit): fail(422, "validation_failed", "limit must be an integer from 1 through 500.")
+        limit = int(raw_limit)
+        if not 1 <= limit <= 500: fail(422, "validation_failed", "limit must be an integer from 1 through 500.")
+        deployment_filter = p.get("deployment_id", [None])[0]
+        if deployment_filter is not None:
+            if not valid_id(deployment_filter): fail(422, "validation_failed", "Invalid deployment_id.")
+            dep = state["deployments"].get(deployment_filter)
+            if dep is None or (principal["role"] == "team" and dep["team_id"] != principal["team_id"]):
+                fail(404, "not_found", "Deployment not found.")
+        after = p.get("after", [None])[0]
+        if after is not None:
+            parts = after.split("/")
+            if len(parts) != 2 or not valid_id(parts[0]) or not valid_id(parts[1]):
+                fail(422, "validation_failed", "after must be two valid ids separated by a slash.")
+            after_key = (parts[0], parts[1])
+        else:
+            after_key = None
+        rows = visible_exposures(state)
+        if principal["role"] == "team":
+            rows = [e for e in rows if state["deployments"][e["deployment_id"]]["team_id"] == principal["team_id"]]
+        if deployment_filter is not None:
+            rows = [e for e in rows if e["deployment_id"] == deployment_filter]
+        if after_key:
+            rows = [e for e in rows if (e["deployment_id"], e["advisory_id"]) > after_key]
+        has_more = len(rows) > limit
+        return 200, {"exposures": rows[:limit], "has_more": has_more}, state
+
+    if path == "/plans" and method == "POST":
+        require_object(body, {"day", "slots"}, {"day", "slots"})
+        day = validate_day(body)
+        if not is_int(body["slots"]) or not 0 <= body["slots"] <= 1000:
+            fail(422, "validation_failed", "slots must be an integer from 0 through 1000.")
+        check_fresh_day(state, day)
+        plan_key = str(day)
+        if plan_key in state["plans"]: fail(409, "already_planned", "A plan already exists for this day.")
+        exposures = [e for e in state["exposures"].values() if e["deployment_id"] in state["deployments"]]
+        candidates = []
+        grouped = {}
+        for e in exposures:
+            did, package = e["deployment_id"], e["package"]
+            dep = state["deployments"][did]
+            if day % 7 not in deployment_config(dep, day)["windows"]:
+                continue
+            current = next((p["version"] for p in current_packages(state, did) if p["package"] == package), None)
+            if current is None: continue
+            current_tuple = parse_version(current)
+            advisory = state["advisories"][e["advisory_id"]]
+            versions = sorted((parse_version(r["version"]), r["version"]) for r in state["releases"].values()
+                              if r["package"] == package and parse_version(r["version"]) > current_tuple)
+            if not versions: continue
+            group = grouped.setdefault((did, package), {"current": current, "exposure_weights": {}, "options": versions})
+            group["exposure_weights"][e["advisory_id"]] = exposure_weight(state, e, day)
+        for (did, package), group in grouped.items():
+            best = None
+            best_weight = 0
+            for _, version in group["options"]:
+                closed = sum(weight for aid, weight in group["exposure_weights"].items()
+                             if not in_ranges(version, state["advisories"][aid]["ranges"]))
+                if closed > best_weight:
+                    best, best_weight = version, closed
+            if best is not None:
+                candidates.append({"deployment_id": did, "package": package, "version": best, "weight": best_weight})
+        candidates.sort(key=lambda c: (-c["weight"], c["deployment_id"], c["package"], parse_version(c["version"])))
+        chosen = candidates[:body["slots"]]
+        upgrades = [{k: c[k] for k in ("deployment_id", "package", "version")} for c in chosen]
+        plan = {"day": day, "slots": body["slots"], "upgrades": upgrades}
+        state["plans"][plan_key] = plan
+        state["high_day"] = max(state["high_day"], day)
+        return 201, {"plan": plan}, state
+
+    if path == "/tokens" and method == "POST":
+        allowed = {"role", "feed", "scanner", "team_id", "token", "day"}
+        require_object(body, allowed, {"token", "day"})
+        day = validate_day(body)
+        targets = []
+        if "role" in body:
+            if body["role"] not in {"team", "feed", "scanner"}: fail(422, "validation_failed", "role must be team, feed, or scanner.")
+            targets.append(body["role"])
+        for name in ("feed", "scanner"):
+            if name in body:
+                if body[name] is not True: fail(422, "validation_failed", f"{name} must be true when present.")
+                targets.append(name)
+        if "team_id" in body and "team" not in targets and not targets:
+            targets.append("team")
+        if len(targets) != 1: fail(422, "validation_failed", "Name exactly one token target.")
+        target = targets[0]
+        team_id = body.get("team_id")
+        if target == "team":
+            if not valid_id(team_id): fail(422, "validation_failed", "team_id is required for a team token.")
+        elif "team_id" in body:
+            fail(422, "validation_failed", "team_id is only valid for a team token.")
+        if not nonempty_string(body["token"]): fail(422, "validation_failed", "token must be a non-empty string.")
+        check_fresh_day(state, day)
+        if target == "team":
+            if team_id not in state["teams"]: fail(404, "not_found", "Team not found.")
+        token = body["token"]
+        if token in state["used_tokens"]: fail(409, "token_taken", "This token has been used before.")
+        if target == "team":
+            for old, who in list(state["tokens"].items()):
+                if who == {"role": "team", "team_id": team_id}: del state["tokens"][old]
+            state["tokens"][token] = {"role": "team", "team_id": team_id}
+            response = {"token": {"team_id": team_id, "day": day}}
+        else:
+            for old, who in list(state["tokens"].items()):
+                if who == {"role": target}: del state["tokens"][old]
+            state["tokens"][token] = {"role": target}
+            response = {"token": {"role": target, "day": day}}
+        state["used_tokens"].append(token)
+        state["used_tokens"] = sorted(set(state["used_tokens"]))
+        state["high_day"] = max(state["high_day"], day)
+        return 200, response, state
+
+    if path == "/summary" and method == "GET":
+        day = state["high_day"]
+        rows = visible_exposures(state, day)
+        return 200, {"day": day, "open_exposures": len(rows), "overdue": sum(1 for e in rows if e["overdue"]),
+                     "exploited_open": sum(1 for e in rows if e["exploited"]),
+                     "risk": sum(exposure_weight(state, e, day) for e in state["exposures"].values())}, state
+
+    fail(404, "not_found", "Path not found.")
+
+
+def deployment_view(state, did):
+    dep = state["deployments"][did]
+    config = deployment_config(dep, state["high_day"])
+    scan = state["scans"].get(did)
+    return {"deployment_id": did, "team_id": dep["team_id"], "criticality": config["criticality"],
+            "windows": config["windows"], "packages": current_packages(state, did),
+            "last_scan_day": scan["day"] if scan else None}
+
+
+def parse_auth_header(header):
+    if not isinstance(header, str): return None
+    match = re.fullmatch(r"Bearer ([^\s]+)", header)
+    return match.group(1) if match else None
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "ExposureStage1"
+
+    def log_message(self, fmt, *args):
+        return
+
+    def send_json(self, status, value):
+        body = b"" if value is None else canonical(value).encode("utf-8")
+        self.send_response(status)
+        if value is not None:
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def handle_request(self):
+        global STATE
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        query = parse_qs(parsed.query, keep_blank_values=True)
+        try:
+            length_text = self.headers.get("Content-Length", "0")
+            if not re.fullmatch(r"[0-9]+", length_text): fail(422, "validation_failed", "Invalid Content-Length.")
+            length = int(length_text)
+            if length > 2_000_000: fail(422, "validation_failed", "Request body is too large.")
+            raw = self.rfile.read(length) if length else None
+            with LOCK:
+                state = copy.deepcopy(STATE)
+                principal = None
+                is_test = path.startswith("/_test/")
+                if path == "/health" and self.command == "GET":
+                    status, value, new_state = execute(state, self.command, path, query, None, {"role": "ops"})
+                    self.send_json(status, value)
+                    return
+                if not is_test:
+                    token = parse_auth_header(self.headers.get("Authorization"))
+                    principal = caller_for_token(state, token)
+                    if principal is None: fail(401, "unauthenticated", "A valid bearer token is required.")
+                    if not role_allowed(self.command, path, principal): fail(403, "forbidden", "This caller may not perform this operation.")
+                else:
+                    principal = {"role": "test"}
+                if not is_test and not (path == "/health" and self.command == "GET"):
+                    validate_known_path(state, self.command, path, principal)
+                body = validate_body(path, self.command, raw)
+
+                idem_required = self.command == "POST" and path in {
+                    "/releases", "/advisories", "/tokens", "/plans"
+                } or self.command == "POST" and bool(re.fullmatch(r"/advisories/[^/]+/exploited", path)) \
+                    or self.command == "POST" and bool(re.fullmatch(r"/deployments/[^/]+/(scans|changes)", path))
+                idem_key = self.headers.get("Idempotency-Key") if idem_required else None
+                if idem_required and (not isinstance(idem_key, str) or not 1 <= len(idem_key) <= 200):
+                    fail(422, "validation_failed", "Idempotency-Key must contain 1 through 200 characters.")
+                scoped = principal_id(principal) if principal["role"] in {"team", "ops", "feed", "scanner"} else "test"
+                id_key = scoped + "\u0000" + idem_key if idem_key is not None else None
+                request_body = body if body is not None else {}
+                if id_key is not None and id_key in state["idempotency"]:
+                    prior = state["idempotency"][id_key]
+                    if prior["path"] != path or prior["body"] != canonical(request_body):
+                        status, value = error(409, "idempotency_key_reuse", "This idempotency key was used for a different request.")
+                    else:
+                        status, value = prior["status"], prior["response"]
+                    self.send_json(status, value)
+                    return
+                # Make all domain validation/state changes on a clone. Failures are persisted
+                # only when they are a completed idempotent response.
+                try:
+                    status, value, new_state = execute(state, self.command, path, query, request_body, principal)
+                    if status in (200, 201) and "day" in request_body and self.command == "POST":
+                        new_state["high_day"] = max(new_state["high_day"], request_body["day"])
+                except APIError as exc:
+                    status, value = error(exc.status, exc.code, exc.message)
+                    new_state = state
+                if id_key is not None:
+                    new_state["idempotency"][id_key] = {"path": path, "body": canonical(request_body),
+                                                         "status": status, "response": value}
+                if new_state != STATE:
+                    persist(new_state)
+                    STATE = new_state
+                self.send_json(status, value)
+        except APIError as exc:
+            self.send_json(exc.status, {"error": {"code": exc.code, "message": exc.message}})
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception:
+            self.send_json(500, {"error": {"code": "internal_error", "message": "The request could not be completed."}})
+
+    do_GET = handle_request
+    do_POST = handle_request
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    port = int(os.environ.get("PORT", "8080"))
+    server = Server(("0.0.0.0", port), Handler)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
