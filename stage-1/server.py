@@ -286,22 +286,138 @@ def validate_export(doc):
     expected = set(empty_state())
     if set(state) != expected:
         fail(422, "validation_failed", "Import export has an invalid state shape.")
-    # Validate graph and serialized values before replacement.
+    # Validate every persisted collection and its cross-references before replacement.
     try:
         if not is_int(state["high_day"]) or state["high_day"] < 0:
-            raise ValueError()
+            raise ValueError("invalid high day")
+        high_day = state["high_day"]
+        for name in ("teams", "deployments", "tokens", "releases", "advisories", "scans", "exposures", "plans", "idempotency"):
+            if not isinstance(state[name], dict):
+                raise ValueError("invalid collection")
+        if not isinstance(state["used_tokens"], list) or any(not nonempty_string(x) for x in state["used_tokens"]):
+            raise ValueError("invalid used tokens")
+        if len(set(state["used_tokens"])) != len(state["used_tokens"]):
+            raise ValueError("duplicate used token")
+        used_tokens = set(state["used_tokens"])
+        principals = set()
+        for team_id, team in state["teams"].items():
+            if not valid_id(team_id) or not isinstance(team, dict) or team != {"team_id": team_id}:
+                raise ValueError("invalid team")
         for token, principal in state["tokens"].items():
             if not nonempty_string(token) or not isinstance(principal, dict) or principal.get("role") not in {"feed", "scanner", "ops", "team"}:
-                raise ValueError()
-            if principal["role"] == "team" and principal.get("team_id") not in state["teams"]:
-                raise ValueError()
-        for exposure in state["exposures"].values():
-            if exposure["deployment_id"] not in state["deployments"] or exposure["advisory_id"] not in state["advisories"]:
-                raise ValueError()
+                raise ValueError("invalid token principal")
+            role = principal["role"]
+            expected_principal = {"role": role, "team_id": principal.get("team_id")} if role == "team" else {"role": role}
+            if principal != expected_principal or (role == "team" and principal["team_id"] not in state["teams"]):
+                raise ValueError("invalid token principal")
+            if token not in used_tokens or principal_id(principal) in principals:
+                raise ValueError("duplicate or unrecorded token")
+            principals.add(principal_id(principal))
+        expected_principals = {"feed", "scanner", "ops"} | {"team:" + team_id for team_id in state["teams"]}
+        if principals != expected_principals:
+            raise ValueError("missing active caller token")
+        for deployment_id, dep in state["deployments"].items():
+            if not valid_id(deployment_id) or not isinstance(dep, dict) or set(dep) != {"deployment_id", "team_id", "history"}:
+                raise ValueError("invalid deployment")
+            if dep["deployment_id"] != deployment_id or dep["team_id"] not in state["teams"] or not isinstance(dep["history"], list) or not dep["history"]:
+                raise ValueError("invalid deployment reference or history")
+            days = []
+            for entry in dep["history"]:
+                if not isinstance(entry, dict) or set(entry) != {"day", "criticality", "windows"}:
+                    raise ValueError("invalid deployment history entry")
+                if not is_int(entry["day"]) or not 0 <= entry["day"] <= high_day or not is_int(entry["criticality"]) or not 1 <= entry["criticality"] <= 5:
+                    raise ValueError("invalid deployment history value")
+                if entry["windows"] != validate_windows(entry["windows"]):
+                    raise ValueError("non-canonical deployment windows")
+                days.append(entry["day"])
+            if days[0] != 0 or days != sorted(set(days)):
+                raise ValueError("invalid deployment history order")
+        for release_key, release in state["releases"].items():
+            if not isinstance(release, dict) or set(release) != {"package", "version", "day"}:
+                raise ValueError("invalid release")
+            if not valid_package(release["package"]):
+                raise ValueError("invalid release package")
+            parse_version(release["version"])
+            if release_key != release["package"] + "@" + release["version"] or not is_int(release["day"]) or not 0 <= release["day"] <= high_day:
+                raise ValueError("invalid release value")
+        for advisory_id, advisory in state["advisories"].items():
+            required = {"advisory_id", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day"}
+            if not valid_id(advisory_id) or not isinstance(advisory, dict) or set(advisory) != required or advisory["advisory_id"] != advisory_id or not valid_package(advisory["package"]):
+                raise ValueError("invalid advisory")
+            if not isinstance(advisory["ranges"], list) or not 1 <= len(advisory["ranges"]) <= 10:
+                raise ValueError("invalid advisory ranges")
+            for item in advisory["ranges"]:
+                validate_range(item)
+            if not is_int(advisory["severity"]) or not 0 <= advisory["severity"] <= 100 or not is_int(advisory["likelihood"]) or not 0 <= advisory["likelihood"] <= 1000:
+                raise ValueError("invalid advisory score")
+            published = advisory["published_day"]
+            exploited = advisory["exploited_day"]
+            if not is_int(published) or not 0 <= published <= high_day or (exploited is not None and (not is_int(exploited) or not published <= exploited <= high_day)):
+                raise ValueError("invalid advisory day")
+        for deployment_id, scan in state["scans"].items():
+            if deployment_id not in state["deployments"] or not isinstance(scan, dict) or set(scan) != {"day", "packages"}:
+                raise ValueError("invalid scan")
+            if not is_int(scan["day"]) or not 0 <= scan["day"] <= high_day or not isinstance(scan["packages"], list):
+                raise ValueError("invalid scan value")
+            names = []
+            for item in scan["packages"]:
+                if not isinstance(item, dict) or set(item) != {"package", "version"} or not valid_package(item["package"]):
+                    raise ValueError("invalid scanned package")
+                parse_version(item["version"])
+                if item["package"] + "@" + item["version"] not in state["releases"]:
+                    raise ValueError("scan references unknown release")
+                names.append(item["package"])
+            if names != sorted(set(names)):
+                raise ValueError("duplicate or unsorted scan package")
+        for exposure_key, exposure in state["exposures"].items():
+            required = {"deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by"}
+            if not isinstance(exposure, dict) or set(exposure) != required:
+                raise ValueError("invalid exposure")
+            deployment_id, advisory_id = exposure["deployment_id"], exposure["advisory_id"]
+            if deployment_id not in state["deployments"] or advisory_id not in state["advisories"] or exposure_key != deployment_id + "\u0000" + advisory_id:
+                raise ValueError("invalid exposure reference")
+            advisory = state["advisories"][advisory_id]
+            if exposure["package"] != advisory["package"] or not is_int(exposure["opened_day"]) or not 0 <= exposure["opened_day"] <= high_day:
+                raise ValueError("invalid exposure fields")
+            if not is_int(exposure["fix_by"]) or exposure["fix_by"] != exposure["opened_day"] + fix_after(advisory["severity"]):
+                raise ValueError("invalid exposure deadline")
+            current = {p["package"]: p["version"] for p in current_packages(state, deployment_id)}
+            if current.get(exposure["package"]) != exposure["version"] or not in_ranges(exposure["version"], advisory["ranges"]):
+                raise ValueError("stale exposure")
+        for plan_key, plan in state["plans"].items():
+            if not isinstance(plan, dict) or set(plan) != {"day", "slots", "upgrades"}:
+                raise ValueError("invalid plan")
+            day = plan["day"]
+            if not is_int(day) or not 0 <= day <= high_day or plan_key != str(day) or not is_int(plan["slots"]) or not 0 <= plan["slots"] <= 1000 or not isinstance(plan["upgrades"], list) or len(plan["upgrades"]) > plan["slots"]:
+                raise ValueError("invalid plan value")
+            seen_upgrades = set()
+            for upgrade in plan["upgrades"]:
+                if not isinstance(upgrade, dict) or set(upgrade) != {"deployment_id", "package", "version"}:
+                    raise ValueError("invalid plan upgrade")
+                did, package = upgrade["deployment_id"], upgrade["package"]
+                if did not in state["deployments"] or not valid_package(package) or not isinstance(upgrade["version"], str):
+                    raise ValueError("invalid plan upgrade reference")
+                parse_version(upgrade["version"])
+                if package + "@" + upgrade["version"] not in state["releases"]:
+                    raise ValueError("plan references unknown release")
+                if (did, package) in seen_upgrades or day % 7 not in deployment_config(state["deployments"][did], day)["windows"]:
+                    raise ValueError("invalid plan eligibility")
+                seen_upgrades.add((did, package))
         for idem in state["idempotency"].values():
             if not isinstance(idem, dict) or set(idem) != {"path", "body", "status", "response"}:
-                raise ValueError()
-    except (KeyError, TypeError, ValueError):
+                raise ValueError("invalid idempotency response")
+            if not isinstance(idem["path"], str) or not idem["path"].startswith("/") or not isinstance(idem["body"], str):
+                raise ValueError("invalid idempotency request")
+            if not is_int(idem["status"]) or not 100 <= idem["status"] <= 599:
+                raise ValueError("invalid idempotency status")
+            parsed_body = json.loads(idem["body"])
+            if not isinstance(parsed_body, dict) or canonical(parsed_body) != idem["body"]:
+                raise ValueError("invalid idempotency body")
+            if idem["response"] is not None and not isinstance(idem["response"], dict):
+                raise ValueError("invalid idempotency response")
+            if idem["status"] == 204 and idem["response"] is not None:
+                raise ValueError("invalid empty response")
+    except (APIError, KeyError, TypeError, ValueError, AttributeError):
         fail(422, "validation_failed", "Import export state is invalid.")
     return copy.deepcopy(state)
 
@@ -318,6 +434,86 @@ def validate_body(path, method, raw):
     if not isinstance(body, dict):
         fail(422, "validation_failed", "The request body must be a JSON object.")
     return body
+
+
+def validate_request_body(path, method, body):
+    """Validate request shape and field constraints before idempotency lookup."""
+    if method != "POST" or body is None:
+        return
+    if path == "/_test/reset":
+        validate_reset(body)
+        return
+    if path == "/_test/import":
+        validate_export(body)
+        return
+    if path == "/releases":
+        require_object(body, {"package", "version", "day"}, {"package", "version", "day"})
+        if not valid_package(body["package"]): fail(422, "validation_failed", "Invalid package name.")
+        parse_version(body["version"])
+        validate_day(body)
+        return
+    if path == "/advisories":
+        require_object(body, {"advisory_id", "package", "ranges", "severity", "likelihood", "day"},
+                       {"advisory_id", "package", "ranges", "severity", "likelihood", "day"})
+        if not valid_id(body["advisory_id"]) or not valid_package(body["package"]):
+            fail(422, "validation_failed", "Invalid advisory id or package name.")
+        if not isinstance(body["ranges"], list) or not 1 <= len(body["ranges"]) <= 10:
+            fail(422, "validation_failed", "ranges must contain one through ten entries.")
+        for item in body["ranges"]: validate_range(item)
+        if not is_int(body["severity"]) or not 0 <= body["severity"] <= 100 or not is_int(body["likelihood"]) or not 0 <= body["likelihood"] <= 1000:
+            fail(422, "validation_failed", "severity or likelihood is outside its allowed range.")
+        validate_day(body)
+        return
+    if re.fullmatch(r"/advisories/[^/]+/exploited", path):
+        require_object(body, {"day"}, {"day"})
+        validate_day(body)
+        return
+    if re.fullmatch(r"/deployments/[^/]+/scans", path):
+        require_object(body, {"day", "packages"}, {"day", "packages"})
+        validate_day(body)
+        if not isinstance(body["packages"], list): fail(422, "validation_failed", "packages must be an array.")
+        seen = set()
+        for item in body["packages"]:
+            require_object(item, {"package", "version"}, {"package", "version"})
+            if not valid_package(item["package"]): fail(422, "validation_failed", "Invalid package name.")
+            parse_version(item["version"])
+            if item["package"] in seen: fail(422, "validation_failed", "A scan may list each package only once.")
+            seen.add(item["package"])
+        return
+    if re.fullmatch(r"/deployments/[^/]+/changes", path):
+        require_object(body, {"day", "criticality", "windows"}, {"day"})
+        if "criticality" not in body and "windows" not in body:
+            fail(422, "validation_failed", "A change must include criticality or windows.")
+        validate_day(body)
+        if "criticality" in body and (not is_int(body["criticality"]) or not 1 <= body["criticality"] <= 5):
+            fail(422, "validation_failed", "criticality must be an integer from 1 through 5.")
+        if "windows" in body: validate_windows(body["windows"])
+        return
+    if path == "/plans":
+        require_object(body, {"day", "slots"}, {"day", "slots"})
+        validate_day(body)
+        if not is_int(body["slots"]) or not 0 <= body["slots"] <= 1000:
+            fail(422, "validation_failed", "slots must be an integer from 0 through 1000.")
+        return
+    if path == "/tokens":
+        require_object(body, {"role", "feed", "scanner", "team_id", "token", "day"}, {"token", "day"})
+        validate_day(body)
+        if not nonempty_string(body["token"]): fail(422, "validation_failed", "token must be a non-empty string.")
+        targets = []
+        if "role" in body:
+            if body["role"] not in {"team", "feed", "scanner"}: fail(422, "validation_failed", "role must be team, feed, or scanner.")
+            targets.append(body["role"])
+        for name in ("feed", "scanner"):
+            if name in body:
+                if body[name] is not True: fail(422, "validation_failed", f"{name} must be true when present.")
+                targets.append(name)
+        if "team_id" in body and "team" not in targets and not targets:
+            targets.append("team")
+        if len(targets) != 1: fail(422, "validation_failed", "Name exactly one token target.")
+        if targets[0] == "team" and not valid_id(body.get("team_id")):
+            fail(422, "validation_failed", "team_id is required for a team token.")
+        if targets[0] != "team" and "team_id" in body:
+            fail(422, "validation_failed", "team_id is only valid for a team token.")
 
 
 def role_allowed(method, path, principal):
@@ -662,6 +858,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not is_test and not (path == "/health" and self.command == "GET"):
                     validate_known_path(state, self.command, path, principal)
                 body = validate_body(path, self.command, raw)
+                validate_request_body(path, self.command, body)
 
                 idem_required = self.command == "POST" and path in {
                     "/releases", "/advisories", "/tokens", "/plans"
