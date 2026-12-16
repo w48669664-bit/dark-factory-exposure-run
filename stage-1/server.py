@@ -402,6 +402,18 @@ def validate_export(doc):
                     raise ValueError("plan references unknown release")
                 if (did, package) in seen_upgrades or day % 7 not in deployment_config(state["deployments"][did], day)["windows"]:
                     raise ValueError("invalid plan eligibility")
+                scan = state["scans"].get(did)
+                if scan is None:
+                    raise ValueError("plan upgrade has no deployment scan")
+                # A later scan may already have carried out the plan, and a
+                # same-day scan may have happened after it. Only use an earlier
+                # latest scan to prove the package state at plan time.
+                if scan["day"] < day:
+                    current = {p["package"]: p["version"] for p in scan["packages"]}.get(package)
+                    if current is None:
+                        raise ValueError("plan upgrades a package not running at plan time")
+                    if parse_version(upgrade["version"]) <= parse_version(current):
+                        raise ValueError("plan upgrade is not newer than the running version")
                 seen_upgrades.add((did, package))
         for idem in state["idempotency"].values():
             if not isinstance(idem, dict) or set(idem) != {"path", "body", "status", "response"}:
