@@ -398,7 +398,8 @@ def validate_export(doc):
                 if did not in state["deployments"] or not valid_package(package) or not isinstance(upgrade["version"], str):
                     raise ValueError("invalid plan upgrade reference")
                 parse_version(upgrade["version"])
-                if package + "@" + upgrade["version"] not in state["releases"]:
+                release = state["releases"].get(package + "@" + upgrade["version"])
+                if release is None or release["day"] > day:
                     raise ValueError("plan references unknown release")
                 if (did, package) in seen_upgrades or day % 7 not in deployment_config(state["deployments"][did], day)["windows"]:
                     raise ValueError("invalid plan eligibility")
@@ -414,6 +415,18 @@ def validate_export(doc):
                         raise ValueError("plan upgrades a package not running at plan time")
                     if parse_version(upgrade["version"]) <= parse_version(current):
                         raise ValueError("plan upgrade is not newer than the running version")
+                    closes_exposure = any(
+                        exposure["deployment_id"] == did
+                        and exposure["package"] == package
+                        and exposure["version"] == current
+                        and exposure["opened_day"] <= day
+                        and state["advisories"][exposure["advisory_id"]]["published_day"] <= day
+                        and in_ranges(current, state["advisories"][exposure["advisory_id"]]["ranges"])
+                        and not in_ranges(upgrade["version"], state["advisories"][exposure["advisory_id"]]["ranges"])
+                        for exposure in state["exposures"].values()
+                    )
+                    if not closes_exposure:
+                        raise ValueError("plan upgrade does not close an open exposure")
                 seen_upgrades.add((did, package))
         for idem in state["idempotency"].values():
             if not isinstance(idem, dict) or set(idem) != {"path", "body", "status", "response"}:
