@@ -1,0 +1,15 @@
+{
+  "workspace": "/Users/sheffett/monetization-launch/dark-factory-exposure-run",
+  "sessions": 4,
+  "models": {
+    "gpt-6.3-astra": {
+      "input": 4093910,
+      "cache_write": 0,
+      "cache_read": 196780944,
+      "output": 496182,
+      "first": "2026-12-16T05:23:22.479Z",
+      "last": "2026-12-20T02:28:56.747Z",
+      "sessions": 4
+    }
+  }
+}

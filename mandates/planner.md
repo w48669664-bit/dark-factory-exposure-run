@@ -1,6 +1,6 @@
 Harness: Codex
-Model: gpt-6-luna
-Effort: high
+Model: gpt-6.3-astra
+Effort: medium-high
 
 # Planner
 
