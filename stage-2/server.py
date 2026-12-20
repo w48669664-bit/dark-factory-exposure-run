@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from operator import itemgetter
 from pathlib import Path
 from versions import ECOSYSTEMS, version_key
 import copy
@@ -230,13 +232,33 @@ def visible_exposures(state, day=None):
     return sorted(output, key=lambda x: (x["deployment_id"], x["advisory_id"]))
 
 
-def exposure_weight(state, exposure, day):
-    dep = state["deployments"][exposure["deployment_id"]]
-    criticality = deployment_config(dep, day)["criticality"]
-    advisory = state["advisories"][exposure["advisory_id"]]
-    exploit_multiplier = 10 if advisory["exploited_day"] is not None and advisory["exploited_day"] <= day else 1
-    overdue_multiplier = 5 if day > exposure["fix_by"] else 1
-    return criticality * advisory["severity"] * exploit_multiplier * overdue_multiplier
+def risk_factors(state, day):
+    criticality = {did: deployment_config(dep, day)["criticality"]
+                   for did, dep in state["deployments"].items()}
+    scores = {aid: adv["severity"] * (10 if adv["exploited_day"] is not None
+                                     and adv["exploited_day"] <= day else 1)
+              for aid, adv in state["advisories"].items()}
+    return criticality, scores
+
+
+def fleet_summary(state):
+    # This cache lives only in the current in-memory state. Reset, import
+    # and restart build a fresh state, and every accepted write invalidates it.
+    if "_summary" not in state:
+        day = state["high_day"]
+        criticality, scores = risk_factors(state, day)
+        exploited = {aid for aid, adv in state["advisories"].items()
+                     if adv["exploited_day"] is not None and adv["exploited_day"] <= day}
+        overdue = exploited_open = risk = 0
+        for exposure in state["exposures"].values():
+            aid = exposure["advisory_id"]
+            late = day > exposure["fix_by"]
+            overdue += late
+            exploited_open += aid in exploited
+            risk += criticality[exposure["deployment_id"]] * scores[aid] * (5 if late else 1)
+        state["_summary"] = {"day": day, "open_exposures": len(state["exposures"]),
+                             "overdue": overdue, "exploited_open": exploited_open, "risk": risk}
+    return state["_summary"]
 
 
 def plan_upgrade_closes_exposure(state, deployment_id, package, target_version, day):
@@ -649,6 +671,27 @@ def route_id(path, pattern):
     return match.group(1) if match else None
 
 
+def oldest_fix(versions, current, advisory):
+    """Jump past entire vulnerable intervals, including overlapping ranges."""
+    eco = advisory["ecosystem"]
+    pos = bisect_right(versions, parse_version(current, eco), key=itemgetter(0))
+    while pos < len(versions):
+        key, spelling = versions[pos]
+        for interval in advisory["ranges"]:
+            start, end = interval["introduced"], interval["fixed"]
+            if start is not None and key < parse_version(start, eco):
+                continue
+            if end is None:
+                return None
+            upper = parse_version(end, eco)
+            if key < upper:
+                pos = bisect_left(versions, (upper,), lo=pos + 1)
+                break
+        else:
+            return key, spelling
+    return None
+
+
 def plan_upgrades(state, day, slots):
     if not slots:
         return []
@@ -661,26 +704,54 @@ def plan_upgrades(state, day, slots):
     eligible = {did for did, dep in state["deployments"].items()
                 if day % 7 in deployment_config(dep, day)["windows"]
                 and not any(start <= day <= end for start, end in state["freezes"].get(did, []))}
-    exposures = sorted((e for e in state["exposures"].values() if e["deployment_id"] in eligible),
-                       key=lambda e: (-exposure_weight(state, e, day), e["deployment_id"], e["advisory_id"]))
+    criticality, scores = risk_factors(state, day)
+    # An advisory identifies one ecosystem and package. All deployments
+    # running the same version therefore share the same candidate search.
+    candidates = {}
+    ranked = []
+    for exposure in state["exposures"].values():
+        did, aid = exposure["deployment_id"], exposure["advisory_id"]
+        if did not in eligible:
+            continue
+        lookup = aid, exposure["version"]
+        if lookup not in candidates:
+            versions = available.get(package_id(exposure), ())
+            candidates[lookup] = oldest_fix(versions, lookup[1], state["advisories"][aid])
+        if candidates[lookup] is not None:
+            weight = criticality[did] * scores[aid] * (5 if day > exposure["fix_by"] else 1)
+            ranked.append((-weight, did, aid, lookup))
+
     upgrades, assigned, used = [], set(), set()
-    for exposure in exposures:
-        did = exposure["deployment_id"]
-        eco, name = package_id(exposure)
-        pair = did, eco, name
+    shared, reuse = {}, {}
+    for _, did, aid, lookup in sorted(ranked):
+        advisory = state["advisories"][aid]
+        eco, name = package = package_id(advisory)
+        pair = did, package
         if pair in assigned:
             continue
-        ranges = state["advisories"][exposure["advisory_id"]]["ranges"]
-        current = parse_version(exposure["version"], eco)
-        for key, spelling in available.get((eco, name), ()):
-            slot = pair if eco == "plain" else (eco, name, key)
-            if key <= current or (len(used) >= slots and slot not in used):
+        if len(used) == slots:
+            # Once full, only the already selected non-plain targets can
+            # be used. This set stays fixed for the rest of the walk.
+            if package not in shared:
                 continue
-            if not in_ranges(spelling, ranges, eco):
-                upgrades.append({"deployment_id": did, "ecosystem": eco, "package": name, "version": spelling})
-                assigned.add(pair)
-                used.add(slot)
-                break
+            if lookup not in reuse:
+                reuse[lookup] = oldest_fix(shared[package], lookup[1], advisory)
+            target = reuse[lookup]
+            if target is None:
+                continue
+        else:
+            target = candidates[lookup]
+            slot = pair if eco == "plain" else (package, target[0])
+            if eco != "plain" and slot not in used:
+                shared.setdefault(package, []).append(target)
+            used.add(slot)
+            if len(used) == slots:
+                for versions in shared.values():
+                    versions.sort()
+        upgrades.append({"deployment_id": did, "ecosystem": eco, "package": name, "version": target[1]})
+        assigned.add(pair)
+        if len(used) == slots and not shared:
+            break
     return upgrades
 
 
@@ -872,11 +943,7 @@ def execute(state, method, path, query, body, principal):
         return 200, response, state
 
     if path == "/summary" and method == "GET":
-        day = state["high_day"]
-        rows = visible_exposures(state, day)
-        return 200, {"day": day, "open_exposures": len(rows), "overdue": sum(1 for e in rows if e["overdue"]),
-                     "exploited_open": sum(1 for e in rows if e["exploited"]),
-                     "risk": sum(exposure_weight(state, e, day) for e in state["exposures"].values())}, state
+        return 200, fleet_summary(state), state
 
     fail(404, "not_found", "Path not found.")
 
@@ -932,6 +999,7 @@ def apply_event(state, event):
     try:
         status, value, _ = execute(state, "POST", path, {}, body, principal)
         state["high_day"] = body["day"]
+        state.pop("_summary", None)
     except APIError as exc:
         status, value = error(exc.status, exc.code, exc.message)
     state["idempotency"][scoped] = {"path": path, "body": canonical(body),
