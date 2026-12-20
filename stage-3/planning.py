@@ -1,4 +1,5 @@
 """Plan simultaneous moves within a deployment, sharing slots across the fleet."""
+from bisect import bisect_right
 from functools import lru_cache
 from versions import version_key
 
@@ -16,6 +17,19 @@ def coordinated(state, ranked, available, slots):
              for rid, release in state["releases"].items() if release.get("requires")}
     affected = {aid: tuple(bounds(r, adv["ecosystem"]) for r in adv["ranges"])
                 for aid, adv in state["advisories"].items()}
+    # Between successive half-open range boundaries every possible client
+    # accepts exactly the same versions, including clients upgraded later.
+    endpoints = {}
+    for (eco, _, _), requirements in edges.items():
+        for target, interval in requirements:
+            endpoints.setdefault((eco, target), set()).update(x for x in interval if x is not None)
+    boundaries = {pkg: sorted(points) for pkg, points in endpoints.items()}
+
+    @lru_cache(maxsize=4096)
+    def signature(eco, name, key):
+        region = bisect_right(boundaries.get((eco, name), ()), key)
+        return region, tuple(sorted(edges.get((eco, name, key), ())))
+
     installed = {}
     for did, scan in state["scans"].items():
         for p in scan["packages"]:
@@ -33,12 +47,30 @@ def coordinated(state, ranked, available, slots):
         moves = {}
         best = None
 
-        def search(name, budget):
-            nonlocal best
+        # Keep the oldest representative *after* checking exposure closure.
+        # A paid target is distinct even when its requirements are identical.
+        domains = {}
+
+        def options(name):
+            if name in domains:
+                return domains[name]
+            seen = set()
+            choices = domains[name] = []
             for key, spelling in available.get((eco, name), ()):
                 if key <= current[name] or (name == root and any(holds(key, r) for r in ranges)):
                     continue
                 cost = int((name, key) not in paid)
+                identity = cost, signature(eco, name, key)
+                if cost > remaining or identity in seen:
+                    continue
+                seen.add(identity)
+                if all(target in current for target, _ in edges.get((eco, name, key), ())):
+                    choices.append((key, spelling, cost))
+            return choices
+
+        def search(name, budget):
+            nonlocal best
+            for key, spelling, cost in options(name):
                 if cost > budget:
                     continue
                 fixed[name] = key
@@ -49,7 +81,7 @@ def coordinated(state, ranked, available, slots):
                 elif (required and not single
                       and (best is None or len(moves) + len(required) < len(best))
                       and sum(p not in reusable for p in required) <= budget - cost):
-                    search(min(required, key=lambda p: (len(available.get((eco, p), ())), p)),
+                    search(min(required, key=lambda p: (len(options(p)), p)),
                            budget - cost)
                 del fixed[name], moves[name]
                 # A full search follows a failed single-upgrade walk.
