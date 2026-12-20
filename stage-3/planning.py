@@ -1,5 +1,5 @@
 """Plan simultaneous moves within a deployment, sharing slots across the fleet."""
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from functools import lru_cache
 from versions import version_key
 
@@ -39,23 +39,11 @@ def coordinated(state, ranked, available, slots):
 
     @lru_cache(maxsize=8192)
     def solve(eco, base, locked, root, ranges, remaining, paid, single):
-        # Every violated edge touching a fixed choice forces the other
-        # endpoint to move. Branch only on those mandatory moves, trying
-        # all newer releases, including versions that drop a requirement.
         current = dict(base)
         fixed = dict(locked)
-        moves = {}
-        best = None
-
-        # Keep the oldest representative *after* checking exposure closure.
-        # A paid target is distinct even when its requirements are identical.
-        domains = {}
 
         def options(name):
-            if name in domains:
-                return domains[name]
             seen = set()
-            choices = domains[name] = []
             for key, spelling in available.get((eco, name), ()):
                 if key <= current[name] or (name == root and any(holds(key, r) for r in ranges)):
                     continue
@@ -65,45 +53,32 @@ def coordinated(state, ranked, available, slots):
                     continue
                 seen.add(identity)
                 if all(target in current for target, _ in edges.get((eco, name, key), ())):
-                    choices.append((key, spelling, cost))
-            return choices
+                    yield key, spelling, cost
 
-        def search(name, budget):
-            nonlocal best
-            for key, spelling, cost in options(name):
-                if cost > budget:
-                    continue
-                fixed[name] = key
-                moves[name] = key, spelling
-                required = conflicts()
-                if required == set():
-                    best = moves.copy()
-                elif (required and not single
-                      and (best is None or len(moves) + len(required) < len(best))
-                      and sum(p not in reusable for p in required) <= budget - cost):
-                    search(min(required, key=lambda p: (len(options(p)), p)),
-                           budget - cost)
-                del fixed[name], moves[name]
-                # A full search follows a failed single-upgrade walk.
-                if best and len(best) <= (1 if single else 2):
-                    return
+        if single:
+            # Only edges incident on the one new upgrade can change.
+            final = {**current, **fixed}
+            for key, spelling, _ in options(root):
+                final[root] = key
+                if all(holds(final.get(target), interval)
+                       for source, release in final.items()
+                       for target, interval in edges.get((eco, source, release), ())
+                       if source == root or target == root):
+                    return {root: (key, spelling)}
+            return None
 
-        def conflicts():
-            required = set()
-            for source, old in base:
-                for target, interval in edges.get((eco, source, fixed.get(source, old)), ()):
-                    if source not in fixed and target not in fixed:
-                        continue
-                    if holds(fixed.get(target, current.get(target)), interval):
-                        continue
-                    if target not in current or (source in fixed and target in fixed):
-                        return None
-                    required.add(target if source in fixed else source)
-            return required
-
-        reusable = {p for p, _ in paid}
-        search(root, remaining)
-        return best
+        # Include the installed version as a zero-cost choice except for
+        # the exposed package. Earlier selections cannot move again.
+        choices = {}
+        for name, old in base:
+            if name in fixed:
+                choices[name] = [(fixed[name], None, 0)]
+            else:
+                choices[name] = [] if name == root else [(old, None, 0)]
+                choices[name].extend(options(name))
+            if not choices[name]:
+                return None
+        return minimum_bundle(eco, edges, current, choices, remaining)
 
     chosen, shared, upgrades = {}, {}, []
     remaining = slots
@@ -141,3 +116,80 @@ def coordinated(state, ranked, available, slots):
         if not changed and not single:
             return upgrades
         single = changed
+
+
+def minimum_bundle(eco, edges, current, choices, budget):
+    """Enforce range constraints both ways before branching on mandatory moves."""
+    keys = {p: [v for v, _, _ in rows] for p, rows in choices.items()}
+    domains = {p: (1 << len(rows)) - 1 for p, rows in choices.items()}
+    free = {p: sum(1 << i for i, (_, _, cost) in enumerate(rows) if not cost)
+            for p, rows in choices.items()}
+    # Each bit is an actual version choice. Group different written ranges
+    # by the choices they accept. Releases dropping an edge allow every bit.
+    groups = {}
+    for source, versions in keys.items():
+        for i, version in enumerate(versions):
+            for target, (low, high) in edges.get((eco, source, version), ()):
+                if target not in keys:
+                    continue  # Only unchanged releases may have missing targets.
+                values = keys[target]
+                start = bisect_left(values, low) if low is not None else 0
+                stop = bisect_left(values, high) if high is not None else len(values)
+                allowed = (1 << stop) - (1 << start)
+                if version == current[source] and values[0] == current[target]:
+                    allowed |= 1  # An unrelated baseline violation is permitted.
+                pair = groups.setdefault((source, target), {})
+                pair[allowed] = pair.get(allowed, 0) | (1 << i)
+    constraints = []
+    for (source, target), group in groups.items():
+        unrestricted = domains[source] ^ sum(group.values())
+        constraints.append((source, target, unrestricted, tuple(group.items())))
+
+    def propagate(active):
+        changed = True
+        while changed:
+            changed = False
+            for source, target, unrestricted, group in constraints:
+                left, right = active[source], active[target]
+                valid = left & unrestricted
+                supported = right if valid else 0
+                for allowed, sources in group:
+                    if sources & left and allowed & right:
+                        valid |= sources & left
+                        supported |= allowed & right
+                if not valid or not supported:
+                    return False
+                if valid != left or supported != right:
+                    active[source], active[target] = valid, supported
+                    changed = True
+        return True
+
+    best = None
+
+    def search(active):
+        nonlocal best
+        if not propagate(active):
+            return
+        forced = [p for p, mask in active.items()
+                  if not (mask & 1 and choices[p][0][1] is None)]
+        if best is not None and len(forced) >= len(best):
+            return
+        if sum(not (active[p] & free[p]) for p in forced) > budget:
+            return
+        # Optional packages can all stay put once each forced choice is
+        # fixed. Propagation already checked every edge touching a move.
+        unresolved = [p for p in forced if active[p].bit_count() > 1]
+        if not unresolved:
+            best = {p: choices[p][active[p].bit_length() - 1][:2] for p in forced}
+            return
+        name = min(unresolved, key=lambda p: (active[p].bit_count(), p))
+        mask = active[name]
+        while mask:
+            bit = mask & -mask
+            search({**active, name: bit})
+            if best is not None and len(best) == len(forced):
+                return
+            mask ^= bit
+
+    search(domains)
+    return best
