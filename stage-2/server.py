@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left, bisect_right, insort
 from operator import itemgetter
 from pathlib import Path
 from versions import ECOSYSTEMS, version_key
@@ -191,6 +191,18 @@ def fix_after(severity):
     return 180
 
 
+def index_exposure(state, exposure, *, remove=False):
+    # Only membership is indexed. Scan spelling, deadlines and live flags
+    # always come from the current records at read time.
+    did, aid = exposure["deployment_id"], exposure["advisory_id"]
+    for eco in (None, exposure["ecosystem"]):
+        ids = state["_open_ids"].setdefault((did, eco), [])
+        if remove:
+            ids.pop(bisect_left(ids, aid))
+        else:
+            insort(ids, aid)
+
+
 def refresh_exposures(state, day, deployment_ids=None, published=None):
     ids = sorted(deployment_ids if deployment_ids is not None else state["deployments"])
     for deployment_id in ids:
@@ -214,22 +226,32 @@ def refresh_exposures(state, day, deployment_ids=None, published=None):
                         "opened_day": day,
                         "fix_by": day + fix_after(advisory["severity"]),
                     }
+                    index_exposure(state, state["exposures"][key])
             else:
-                state["exposures"].pop(key, None)
+                closed = state["exposures"].pop(key, None)
+                if closed is not None:
+                    index_exposure(state, closed, remove=True)
 
 
-def visible_exposures(state, day=None):
-    day = state["high_day"] if day is None else day
-    output = []
-    for exposure in state["exposures"].values():
-        advisory = state["advisories"][exposure["advisory_id"]]
-        exploit = advisory["exploited_day"] is not None and advisory["exploited_day"] <= day
-        output.append({
-            **exposure,
-            "exploited": exploit,
-            "overdue": day > exposure["fix_by"],
-        })
-    return sorted(output, key=lambda x: (x["deployment_id"], x["advisory_id"]))
+def exposure_page(state, principal, deployment, eco, after, limit):
+    rows = []
+    day = state["high_day"]
+    deployments = [deployment] if deployment else sorted(state["deployments"])
+    for did in deployments:
+        if after and did < after[0]:
+            continue
+        if principal["role"] == "team" and state["deployments"][did]["team_id"] != principal["team_id"]:
+            continue
+        ids = state["_open_ids"].get((did, eco), ())
+        start = bisect_right(ids, after[1]) if after and did == after[0] else 0
+        for aid in ids[start:start + limit + 1 - len(rows)]:
+            if len(rows) == limit:
+                return {"exposures": rows, "has_more": True}
+            exposure = state["exposures"][did + "\0" + aid]
+            exploited = state["advisories"][aid]["exploited_day"]
+            rows.append({**exposure, "exploited": exploited is not None and exploited <= day,
+                         "overdue": day > exposure["fix_by"]})
+    return {"exposures": rows, "has_more": False}
 
 
 def risk_factors(state, day):
@@ -874,17 +896,7 @@ def execute(state, method, path, query, body, principal):
         eco = p.get("ecosystem", [None])[0]
         if eco is not None and eco not in ECOSYSTEMS:
             fail(422, "validation_failed", "Unknown ecosystem.")
-        rows = visible_exposures(state)
-        if eco is not None:
-            rows = [row for row in rows if row["ecosystem"] == eco]
-        if principal["role"] == "team":
-            rows = [e for e in rows if state["deployments"][e["deployment_id"]]["team_id"] == principal["team_id"]]
-        if deployment_filter is not None:
-            rows = [e for e in rows if e["deployment_id"] == deployment_filter]
-        if after_key:
-            rows = [e for e in rows if (e["deployment_id"], e["advisory_id"]) > after_key]
-        has_more = len(rows) > limit
-        return 200, {"exposures": rows[:limit], "has_more": has_more}, state
+        return 200, exposure_page(state, principal, deployment_filter, eco, after_key, limit), state
 
     if path == "/plans" and method == "POST":
         require_object(body, {"day", "slots"}, {"day", "slots"})
@@ -981,7 +993,9 @@ def bootstrap(base):
             for upgrade in plan["upgrades"]:
                 upgrade["ecosystem"] = "plain"
     state["releases"] = {release_id(r): r for r in state["releases"].values()}
-    state.update(schema=2, yanks=set(), freezes={})
+    state.update(schema=2, yanks=set(), freezes={}, _open_ids={})
+    for exposure in state["exposures"].values():
+        index_exposure(state, exposure)
     return state
 
 
